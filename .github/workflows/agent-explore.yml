@@ -2,11 +2,6 @@ name: Agent — Explore The Tickets
 
 # The third workflow in the software factory, and the one that runs first.
 #
-# SHARED BY EVERY PROJECT
-#   This file lives once, in Jalane520520520/factory. Each project calls it from a
-#   small .github/workflows/factory-*.yml that tools/factory-init.sh writes
-#   (trigger, label check, concurrency, its setup and check commands).
-#
 # WHAT TRIGGERS IT
 #   Someone puts the `agent:explore` label on an issue. The run then ignores
 #   which issue that was. It explores EVERY open issue labelled
@@ -88,35 +83,32 @@ name: Agent — Explore The Tickets
 #         --description "The factory explores this ticket"
 
 on:
-  workflow_call:
-    inputs:
-      setup:
-        description: Shell command that installs the project's tools (run from the repo root). Empty = nothing.
-        type: string
-        default: ""
-      check:
-        description: The project's one check command; the agent runs it before every commit.
-        type: string
-        default: ""
-    secrets:
-      CLAUDE_CODE_OAUTH_TOKEN:
-        required: true
-      FACTORY_PAT:
-        required: true
+  issues:
+    types: [labeled]
 
+# One batch at a time, and never cancelled. A label that lands mid-run queues
+# one more run behind this one, and that run lists the batch again when it
+# starts. The issues this run took are `agent:in-progress` by then, so that
+# batch is only what was labelled mid-run, and nothing is lost. Every other
+# label gets a throwaway group of its own, so it can never bump that queued run.
+concurrency:
+  group: ${{ github.event.label.name == 'agent:explore' && 'agent-explore' || format('ignore-{0}', github.run_id) }}
+  cancel-in-progress: false
 
 jobs:
   explore:
+    if: github.event.label.name == 'agent:explore'
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
     permissions:
       contents: read # the checkout. The tickets are read with FACTORY_PAT.
 
-    # The batch it was given. The plan goes to the apply job as a file (see
-    # "Hand the plan to the apply job").
+    # The batch it was given, and the plan it came back with. The apply job
+    # reads both.
     outputs:
       batch: ${{ steps.batch.outputs.numbers }}
+      plan: ${{ steps.plan.outputs.json }}
 
     env:
       GH_REPO: ${{ github.repository }}
@@ -170,34 +162,35 @@ jobs:
             gh issue edit "$n" --add-label "agent:in-progress"
           done
 
-      - name: Checkout the shared factory
-        # The agent scripts, prompts and skills live in Jalane520520520/factory,
-        # one copy for every project. Kept out of the project's git status.
-        uses: actions/checkout@v4
-        with:
-          repository: Jalane520520520/factory
-          token: ${{ secrets.FACTORY_PAT }}
-          path: .factory
-          persist-credentials: false
-
-      - name: Hide the factory from git
-        run: echo ".factory/" >> .git/info/exclude
-
       - name: Setup Node.js 22
         if: steps.batch.outputs.numbers != '[]'
         uses: actions/setup-node@v4
         with:
           node-version: "22"
           cache: npm
-          cache-dependency-path: .factory/package-lock.json
 
       - name: Install dependencies
         if: steps.batch.outputs.numbers != '[]'
-        run: npm ci --prefix .factory
+        run: npm ci
 
       - name: Install Claude Code
         if: steps.batch.outputs.numbers != '[]'
         run: npm install -g @anthropic-ai/claude-code
+
+      - name: Cache agent-browser's Chrome
+        if: steps.batch.outputs.numbers != '[]'
+        uses: actions/cache@v4
+        with:
+          path: ~/.agent-browser/browsers
+          key: agent-browser-0.27.0-${{ runner.os }}
+
+      - name: Install agent-browser
+        # The agent drives the app with it for screenshots and checks. Without
+        # it here, each run installs it mid-session.
+        if: steps.batch.outputs.numbers != '[]'
+        run: |
+          npm install -g agent-browser@0.27.0
+          agent-browser install
 
       - name: Explore
         if: steps.batch.outputs.numbers != '[]'
@@ -206,18 +199,14 @@ jobs:
           OUTPUT_DIR: ${{ runner.temp }}
         # The plan comes back as plan.json, shaped and validated by
         # .sandcastle/agent-workflows/explore/plan-schema.ts.
-        run: node .factory/node_modules/.bin/tsx .factory/.sandcastle/agent-workflows/explore/explore.ts
+        run: npx tsx .sandcastle/agent-workflows/explore/explore.ts
 
       - name: Hand the plan to the apply job
-        # A file, not a job output: GitHub drops a whole job output that looks
-        # like it holds a secret, and a ticket about the SQL login quotes
-        # `UID=u;PWD=...` (run 51325443738 blocked 25 tickets that way).
+        id: plan
         if: steps.batch.outputs.numbers != '[]'
-        uses: actions/upload-artifact@v4
-        with:
-          name: explore-plan
-          path: ${{ runner.temp }}/plan.json
-          if-no-files-found: error
+        run: |
+          set -euo pipefail
+          echo "json=$(jq -c . "$RUNNER_TEMP/plan.json")" >> "$GITHUB_OUTPUT"
 
       - name: Hand the screenshots to the apply job
         if: steps.batch.outputs.numbers != '[]'
@@ -254,21 +243,16 @@ jobs:
           path: /tmp/evidence
           merge-multiple: true
 
-      - name: Take the plan from the explore job
-        uses: actions/download-artifact@v4
-        with:
-          name: explore-plan
-          path: /tmp
-
       - name: Check the plan
         env:
           # Through env, never pasted into the script. A `${{ }}` inside
-          # `run:` is text bash runs.
+          # `run:` is text bash runs, and the plan was written by an agent
+          # that has just read a pile of untrusted issues.
           BATCH: ${{ needs.explore.outputs.batch }}
+          PLAN: ${{ needs.explore.outputs.plan }}
         run: |
           set -euo pipefail
-          # The plan was written by an agent that has just read a pile of
-          # untrusted issues: it is read as data, never run.
+          printf '%s' "$PLAN" > /tmp/plan.json
           [ -s /tmp/plan.json ] || { echo "The explore run returned no plan." >&2; exit 1; }
 
           # Every rule, written as "what is wrong". An empty list means apply.
